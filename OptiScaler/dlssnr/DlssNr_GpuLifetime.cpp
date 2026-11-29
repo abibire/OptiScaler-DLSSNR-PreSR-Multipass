@@ -87,6 +87,22 @@ struct GpuLifetime::Impl
     };
     GUID watchKey {};
     bool watchKeyValid = SUCCEEDED(CoCreateGuid(&watchKey));
+    // A wrapping layer (ReShade, for example) can hand NGX its own command-list proxy while the real
+    // ExecuteCommandLists/Reset hooks see the original list, so the two pointers never compare equal and
+    // every setup looks discarded. Wrappers forward private data to the original object, so the watch tag
+    // set in Record identifies the recording through either pointer.
+    std::shared_ptr<Recording> Tagged(ID3D12CommandList* list)
+    {
+        if (!watchKeyValid || !list)
+            return {};
+        IUnknown* data = nullptr;
+        UINT size = sizeof(data);
+        if (FAILED(list->GetPrivateData(watchKey, &size, &data)) || size != sizeof(data) || !data)
+            return {};
+        auto use = static_cast<RecordingWatch*>(data)->recording.lock();
+        data->Release();
+        return use;
+    }
     using Uses = std::vector<std::shared_ptr<Recording>>;
     struct Retired
     {
@@ -185,8 +201,9 @@ void GpuLifetime::Submitted(ID3D12CommandQueue* queue, UINT count, ID3D12Command
     for (UINT i = 0; i < count; ++i)
     {
         const auto* commands = Identity(lists[i]);
+        const auto tagged = impl->Tagged(lists[i]);
         for (const auto& use : impl->recordings)
-            if (use->open && use->commands == commands &&
+            if (use->open && (use->commands == commands || use == tagged) &&
                 std::find(matched.begin(), matched.end(), use.get()) == matched.end())
                 matched.push_back(use.get());
     }
@@ -213,9 +230,10 @@ void GpuLifetime::Submitted(ID3D12CommandQueue* queue, UINT count, ID3D12Command
 void GpuLifetime::ResetRecording(ID3D12CommandList* commands)
 {
     std::lock_guard lock(impl->mutex);
+    const auto tagged = impl->Tagged(commands);
     commands = Identity(commands);
     for (auto& use : impl->recordings)
-        if (use->commands == commands)
+        if (use->commands == commands || use == tagged)
             use->open = false;
     Collect();
 }
